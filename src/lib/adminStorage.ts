@@ -78,12 +78,19 @@ async function run<T extends { error: PostgrestLikeError | null }>(
 
 /* --- Normalização --- */
 
-// Preenche o nome da categoria a partir do slug, para nunca salvar vazio
+// Lucro unitário = Valor de venda - Custo de compra (arredondado em centavos)
+export function calcLucro(valor: number, custo: number): number {
+  return Math.round((valor - custo) * 100) / 100;
+}
+
+// Garante lucro calculado a partir do custo e preenche o nome da categoria
 function normalizeItem(item: ItemVenda): ItemVenda {
   const category = item.categorySlug ? getCategoryBySlug(item.categorySlug) : undefined;
+  const custo = item.custo ?? item.valor - item.lucro;
   return {
     ...item,
-    custo: item.custo ?? item.valor - item.lucro,
+    custo,
+    lucro: calcLucro(item.valor, custo),
     categoryName: category?.name ?? item.categoryName ?? '',
   };
 }
@@ -170,10 +177,51 @@ export async function registrarVendaAsync(
 
   return updateAdminItemAsync({
     ...item,
-    estoqueAtual: Math.max(0, item.estoqueAtual - qtdAVender),
     qtdVendida: item.qtdVendida + qtdAVender,
     valorPago: (item.valorPago || 0) + totalVenda,
     historicoVendas: [novaTransacao, ...(item.historicoVendas || [])],
+  });
+}
+
+const roundCents = (v: number) => Math.round(v * 100) / 100;
+
+// Diminui a quantidade vendida de um modelo (para corrigir vendas a mais).
+// Desconta das vendas mais recentes para as mais antigas, usando o preço
+// de cada venda; vendas que chegam a 0 saem do histórico.
+export async function diminuirVendasAsync(item: ItemVenda, qtdARemover: number): Promise<ItemVenda> {
+  const total = Math.min(Math.floor(qtdARemover), item.qtdVendida);
+  if (total <= 0) return item;
+
+  let restante = total;
+  let valorRemovido = 0;
+  const novoHistorico: RegistroVenda[] = [];
+
+  // O histórico é gravado com a venda mais recente primeiro
+  for (const venda of item.historicoVendas || []) {
+    if (restante === 0 || venda.quantidade <= 0) {
+      novoHistorico.push(venda);
+      continue;
+    }
+    const tirar = Math.min(restante, venda.quantidade);
+    const precoUnitario = venda.valorTotal / venda.quantidade;
+    const quantidade = venda.quantidade - tirar;
+    restante -= tirar;
+    valorRemovido += tirar * precoUnitario;
+
+    if (quantidade > 0) {
+      const valorTotal = roundCents(quantidade * precoUnitario);
+      novoHistorico.push({ ...venda, quantidade, valorTotal, valorPago: valorTotal });
+    }
+  }
+
+  // Unidades vendidas sem registro no histórico: usa o preço atual
+  valorRemovido += restante * item.valor;
+
+  return updateAdminItemAsync({
+    ...item,
+    qtdVendida: item.qtdVendida - total,
+    valorPago: Math.max(0, roundCents((item.valorPago || 0) - valorRemovido)),
+    historicoVendas: novoHistorico,
   });
 }
 

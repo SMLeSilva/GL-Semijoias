@@ -12,6 +12,8 @@ import {
   deleteAdminItemAsync,
   registrarVendaAsync,
   calculateResumoFinanceiro,
+  calcLucro,
+  diminuirVendasAsync,
 } from '@/lib/adminStorage';
 import { categories } from '@/data/categories';
 import {
@@ -23,10 +25,8 @@ import {
   Trash2,
   ShoppingBag,
   X,
-  Filter,
   RefreshCw,
   Sparkles,
-  Boxes,
   CheckCircle2,
   AlertTriangle,
   Table,
@@ -34,6 +34,7 @@ import {
   Database,
   Cloud,
   WifiOff,
+  Minus,
 } from 'lucide-react';
 
 type Toast = { message: string; type: 'success' | 'error' };
@@ -45,7 +46,6 @@ function errorMessage(err: unknown): string {
 export default function AdminPage() {
   const [items, setItems] = useState<ItemVenda[]>([]);
   const [search, setSearch] = useState('');
-  const [filterEstoque, setFilterEstoque] = useState<'TODOS' | 'DISPONIVEL' | 'ESGOTADO'>('TODOS');
   const [saveToast, setSaveToast] = useState<Toast | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -65,13 +65,17 @@ export default function AdminPage() {
   // Form de Produto (Novo / Editar Modal)
   const [formNome, setFormNome] = useState('');
   const [formValor, setFormValor] = useState('');
-  const [formLucro, setFormLucro] = useState('');
-  const [formEstoqueAtual, setFormEstoqueAtual] = useState('10');
-  const [formObservacao, setFormObservacao] = useState('');
+  const [formCusto, setFormCusto] = useState('');
   const [formCategorySlug, setFormCategorySlug] = useState('brincos');
 
   // Form de Registrar Venda
   const [vendaQtd, setVendaQtd] = useState('1');
+
+  // Modal "Diminuir vendas" - guarda só o id para sempre exibir a versão
+  // mais recente da linha
+  const [diminuirItemId, setDiminuirItemId] = useState<number | null>(null);
+  const [qtdDiminuir, setQtdDiminuir] = useState(1);
+  const diminuirItem = diminuirItemId !== null ? items.find((i) => i.id === diminuirItemId) ?? null : null;
 
   // Retorna true se carregou do Supabase com sucesso
   const loadData = async (): Promise<boolean> => {
@@ -119,26 +123,21 @@ export default function AdminPage() {
 
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
-      const matchesSearch =
+      return (
         item.nome.toLowerCase().includes(search.toLowerCase()) ||
-        String(item.id).includes(search) ||
-        (item.observacao && item.observacao.toLowerCase().includes(search.toLowerCase()));
-
-      let matchesEstoque = true;
-      if (filterEstoque === 'DISPONIVEL') matchesEstoque = item.estoqueAtual > 0;
-      if (filterEstoque === 'ESGOTADO') matchesEstoque = item.estoqueAtual === 0;
-
-      return matchesSearch && matchesEstoque;
+        String(item.id).includes(search)
+      );
     });
-  }, [items, search, filterEstoque]);
+  }, [items, search]);
 
   // --- Handlers de Edição Direta estilo Excel ---
   // Digitar só altera a tela; a gravação acontece ao sair do campo (ou Enter).
   const applyCellChange = (item: ItemVenda, field: keyof ItemVenda, value: any): ItemVenda => {
     const newItem = { ...item, [field]: value };
-    // Recalcular custo se valor ou lucro mudar
-    if (field === 'valor' || field === 'lucro') {
-      newItem.custo = Math.max(0, newItem.valor - newItem.lucro);
+    // Lucro é sempre calculado: Valor - Custo
+    if (field === 'valor' || field === 'custo') {
+      newItem.custo = newItem.custo ?? item.valor - item.lucro;
+      newItem.lucro = calcLucro(newItem.valor, newItem.custo);
     }
     return newItem;
   };
@@ -182,7 +181,7 @@ export default function AdminPage() {
         nome: 'Novo Modelo (Edite aqui)',
         valor: 100.00,
         lucro: 50.00,
-        estoqueAtual: 5,
+        estoqueAtual: 0,
         custo: 50.00,
         observacao: '',
         categorySlug: 'brincos',
@@ -201,9 +200,7 @@ export default function AdminPage() {
     setEditingItem(null);
     setFormNome('');
     setFormValor('');
-    setFormLucro('');
-    setFormEstoqueAtual('10');
-    setFormObservacao('');
+    setFormCusto('');
     setFormCategorySlug('brincos');
     setIsItemModalOpen(true);
   };
@@ -213,9 +210,8 @@ export default function AdminPage() {
     if (isSaving) return;
 
     const val = parseFloat(formValor) || 0;
-    const luc = parseFloat(formLucro) || 0;
-    const est = parseInt(formEstoqueAtual, 10) || 0;
-    const cus = val - luc;
+    const cus = parseFloat(formCusto) || 0;
+    const luc = calcLucro(val, cus);
 
     setIsSaving(true);
     try {
@@ -225,9 +221,7 @@ export default function AdminPage() {
           nome: formNome,
           valor: val,
           lucro: luc,
-          estoqueAtual: est,
           custo: cus,
-          observacao: formObservacao,
           categorySlug: formCategorySlug,
         });
         setItems((prevItems) => prevItems.map((i) => (i.id === saved.id ? saved : i)));
@@ -237,9 +231,9 @@ export default function AdminPage() {
           nome: formNome,
           valor: val,
           lucro: luc,
-          estoqueAtual: est,
+          estoqueAtual: 0,
           custo: cus,
-          observacao: formObservacao,
+          observacao: '',
           categorySlug: formCategorySlug,
         });
         setItems((prevItems) => [created, ...prevItems]);
@@ -280,11 +274,6 @@ export default function AdminPage() {
     const item = items.find((i) => i.id === selectedVendaItem.id) ?? selectedVendaItem;
     const q = parseInt(vendaQtd, 10) || 1;
 
-    if (q > item.estoqueAtual) {
-      alert(`Quantidade a vender (${q}) maior do que o estoque disponível (${item.estoqueAtual})!`);
-      return;
-    }
-
     setIsSaving(true);
     try {
       const saved = await registrarVendaAsync(item, q);
@@ -293,6 +282,30 @@ export default function AdminPage() {
       showToast(`Venda de ${q} un gravada no histórico!`);
     } catch (err) {
       showToast(errorMessage(err), 'error');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // --- Diminuir vendas (corrigir vendas registradas a mais) ---
+  const handleOpenDiminuir = (item: ItemVenda) => {
+    setDiminuirItemId(item.id);
+    setQtdDiminuir(1);
+  };
+
+  const handleConfirmDiminuir = async () => {
+    if (!diminuirItem || isSaving) return;
+    const qtd = Math.min(qtdDiminuir, diminuirItem.qtdVendida);
+    if (qtd <= 0) return;
+
+    setIsSaving(true);
+    try {
+      const saved = await diminuirVendasAsync(diminuirItem, qtd);
+      setItems((prevItems) => prevItems.map((i) => (i.id === saved.id ? saved : i)));
+      setDiminuirItemId(null);
+      showToast(`${qtd} un removida(s) das vendas. Agora: ${saved.qtdVendida} un.`);
+    } catch (err) {
+      await handleSaveError(err);
     } finally {
       setIsSaving(false);
     }
@@ -331,7 +344,7 @@ export default function AdminPage() {
         <div>
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="font-serif text-2xl sm:text-3xl font-bold text-white tracking-wide flex items-center gap-2">
-              Painel de Controle de Estoque & Vendas
+              Painel de Controle de Vendas
               <Sparkles className="w-6 h-6 text-[#D4AF37]" />
             </h1>
 
@@ -353,7 +366,7 @@ export default function AdminPage() {
             )}
           </div>
           <p className="text-xs sm:text-sm text-neutral-400 mt-1">
-            Gestão simplificada de modelos, edição rápida de valores e saldo de estoque
+            Gestão simplificada de modelos, valores e vendas
           </p>
         </div>
 
@@ -392,7 +405,7 @@ export default function AdminPage() {
           </div>
           <div className="space-y-1.5">
             <h2 className="font-serif text-xl font-bold text-white">
-              Não foi possível carregar o estoque
+              Não foi possível carregar os dados
             </h2>
             <p className="text-sm text-neutral-400 max-w-lg mx-auto">{loadError}</p>
           </div>
@@ -408,7 +421,7 @@ export default function AdminPage() {
       ) : isLoading && items.length === 0 ? (
         <div className="flex flex-col items-center gap-3 py-16">
           <div className="w-8 h-8 border-2 border-[#D4AF37] border-t-transparent rounded-full animate-spin" />
-          <span className="text-xs text-neutral-400">Carregando estoque do Supabase...</span>
+          <span className="text-xs text-neutral-400">Carregando dados do Supabase...</span>
         </div>
       ) : (
       <>
@@ -430,7 +443,7 @@ export default function AdminPage() {
             </div>
             <p className="text-[11px] text-emerald-400 flex items-center gap-1 font-medium">
               <TrendingUp className="w-3.5 h-3.5" />
-              {resumo.qtdVendidosTotal} unidade(s) vendida(s)
+              Valor bruto de todas as vendas
             </p>
           </div>
         </div>
@@ -455,19 +468,19 @@ export default function AdminPage() {
           </div>
         </div>
 
-        {/* Peças em Estoque */}
+        {/* Peças Vendidas */}
         <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-5 space-y-3 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-neutral-400 uppercase tracking-wider">
-              Saldo em Estoque
+              Peças Vendidas
             </span>
             <div className="w-10 h-10 rounded-xl bg-sky-500/10 border border-sky-500/20 text-sky-400 flex items-center justify-center">
-              <Boxes className="w-5 h-5" />
+              <ShoppingBag className="w-5 h-5" />
             </div>
           </div>
           <div className="space-y-1">
             <div className="text-2xl font-bold text-sky-400 tracking-tight">
-              {resumo.qtdEstoqueTotal} un
+              {resumo.qtdVendidosTotal} un
             </div>
             <p className="text-[11px] text-neutral-400 font-medium">
               Em {resumo.totalModelos} modelo(s) cadastrado(s)
@@ -476,7 +489,7 @@ export default function AdminPage() {
         </div>
       </div>
 
-      {/* Busca e Filtros */}
+      {/* Busca */}
       <div className="bg-neutral-900 border border-neutral-800 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row items-center justify-between gap-4">
         <div className="relative w-full md:w-80">
           <Search className="w-4 h-4 text-neutral-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -484,23 +497,9 @@ export default function AdminPage() {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por código, nome ou notas..."
+            placeholder="Buscar por código ou nome..."
             className="w-full bg-neutral-950 border border-neutral-800 focus:border-[#D4AF37] rounded-xl pl-10 pr-4 py-2 text-xs text-white placeholder:text-neutral-500 focus:outline-none"
           />
-        </div>
-
-        <div className="flex items-center gap-3 w-full md:w-auto">
-          <Filter className="w-3.5 h-3.5 text-neutral-500" />
-          <span className="text-xs font-medium text-neutral-400">Estoque:</span>
-          <select
-            value={filterEstoque}
-            onChange={(e) => setFilterEstoque(e.target.value as any)}
-            className="bg-neutral-950 border border-neutral-800 text-xs text-white rounded-lg px-3 py-1.5 focus:outline-none focus:border-[#D4AF37]"
-          >
-            <option value="TODOS">Todos os Produtos ({resumo.totalModelos})</option>
-            <option value="DISPONIVEL">Disponíveis no Estoque (&gt; 0)</option>
-            <option value="ESGOTADO">Esgotados (0 un)</option>
-          </select>
         </div>
       </div>
 
@@ -513,31 +512,29 @@ export default function AdminPage() {
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-16 text-center">Código</th>
                 <th className="py-3.5 px-4 border-r border-neutral-800/80 min-w-[220px]">Nome do Modelo</th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-32">Categoria</th>
-                <th className="py-3.5 px-3 border-r border-neutral-800/80 w-24 text-center">Estoque</th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-24 text-center">Vendas</th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-36 min-w-[140px] text-right">Valor Un. (R$)</th>
-                <th className="py-3.5 px-3 border-r border-neutral-800/80 w-36 min-w-[140px] text-right">Lucro Un. (R$)</th>
+                <th className="py-3.5 px-3 border-r border-neutral-800/80 w-36 min-w-[140px] text-right">Custo Un. (R$)</th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-32 min-w-[125px] text-right text-neutral-500">
-                  <span className="flex items-center justify-end gap-1" title="Fórmula Excel: Custo = Valor - Lucro">
-                    <Calculator className="w-3 h-3 text-[#D4AF37]" /> Custo (fx)
+                  <span className="flex items-center justify-end gap-1" title="Fórmula: Lucro = Valor - Custo">
+                    <Calculator className="w-3 h-3 text-[#D4AF37]" /> Lucro Un. (fx)
                   </span>
                 </th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-36 min-w-[140px] text-right">Total Faturado</th>
                 <th className="py-3.5 px-3 border-r border-neutral-800/80 w-36 min-w-[140px] text-right text-[#D4AF37]">Total Lucro</th>
-                <th className="py-3.5 px-4 border-r border-neutral-800/80 min-w-[180px]">Observações / Gaveta</th>
                 <th className="py-3.5 px-4 text-center w-28">Ações</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-800/70 font-sans text-[12px]">
               {filteredItems.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="py-12 text-center text-neutral-500">
-                    Nenhum modelo cadastrado. Clique em <strong>"+ Linha Rápida"</strong> para começar!
+                  <td colSpan={10} className="py-12 text-center text-neutral-500">
+                    Nenhum modelo encontrado. Clique em <strong>&quot;+ Adicionar Modelo&quot;</strong> para cadastrar!
                   </td>
                 </tr>
               ) : (
                 filteredItems.map((item) => {
-                  const custoCalc = item.custo ?? Math.max(0, item.valor - item.lucro);
+                  const custoAtual = item.custo ?? item.valor - item.lucro;
                   const totalFaturadoItem = item.qtdVendida * item.valor;
                   const totalLucroItem = item.qtdVendida * item.lucro;
 
@@ -586,27 +583,6 @@ export default function AdminPage() {
                         </select>
                       </td>
 
-                      {/* ESTOQUE ATUAL (Input Number Direto com badge visual) */}
-                      <td className="py-1.5 px-2 border-r border-neutral-800/50 text-center">
-                        <div className="flex items-center justify-center">
-                          <input
-                            type="number"
-                            min="0"
-                            value={item.estoqueAtual}
-                            onChange={(e) => handleCellChange(item.id, 'estoqueAtual', parseInt(e.target.value, 10) || 0)}
-                            onBlur={() => handleCellBlur(item.id)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') e.currentTarget.blur();
-                            }}
-                            className={`w-20 text-center font-bold font-mono rounded-lg px-2 py-1.5 text-xs sm:text-sm focus:outline-none transition-all ${
-                              item.estoqueAtual > 0
-                                ? 'bg-sky-500/10 border border-sky-500/30 text-sky-400 focus:bg-neutral-950 focus:border-sky-500'
-                                : 'bg-rose-500/10 border border-rose-500/30 text-rose-400 focus:bg-neutral-950 focus:border-rose-500'
-                            }`}
-                          />
-                        </div>
-                      </td>
-
                       {/* QTD VENDIDA (Readonly) */}
                       <td className="py-2.5 px-3 border-r border-neutral-800/50 text-center font-mono">
                         <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-bold inline-flex items-center gap-1">
@@ -631,25 +607,30 @@ export default function AdminPage() {
                         />
                       </td>
 
-                      {/* LUCRO UNITÁRIO (Input Number Direto - Amplo) */}
+                      {/* CUSTO UNITÁRIO (Input Number Direto - quanto custou comprar a peça) */}
                       <td className="py-1.5 px-2 border-r border-neutral-800/50">
                         <input
                           type="number"
                           step="0.01"
                           min="0"
-                          value={item.lucro}
-                          onChange={(e) => handleCellChange(item.id, 'lucro', parseFloat(e.target.value) || 0)}
+                          value={custoAtual}
+                          onChange={(e) => handleCellChange(item.id, 'custo', parseFloat(e.target.value) || 0)}
                           onBlur={() => handleCellBlur(item.id)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') e.currentTarget.blur();
                           }}
-                          className="w-full text-right bg-neutral-950/40 hover:bg-neutral-950 focus:bg-neutral-950 border border-neutral-800/60 focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 rounded-lg px-3 py-1.5 text-xs sm:text-sm text-emerald-400 font-mono font-bold focus:outline-none transition-all"
+                          className="w-full text-right bg-neutral-950/40 hover:bg-neutral-950 focus:bg-neutral-950 border border-neutral-800/60 focus:border-[#D4AF37] focus:ring-1 focus:ring-[#D4AF37] rounded-lg px-3 py-1.5 text-xs sm:text-sm text-neutral-200 font-mono font-bold focus:outline-none transition-all"
                         />
                       </td>
 
-                      {/* CUSTO UNITÁRIO (Fórmula Automática = Valor - Lucro) */}
-                      <td className="py-2.5 px-3 border-r border-neutral-800/50 text-right font-mono text-xs sm:text-sm text-neutral-400 bg-neutral-950/20 font-medium">
-                        {fmt(custoCalc)}
+                      {/* LUCRO UNITÁRIO (Fórmula Automática = Valor - Custo) */}
+                      <td
+                        className={`py-2.5 px-3 border-r border-neutral-800/50 text-right font-mono text-xs sm:text-sm bg-neutral-950/20 font-bold ${
+                          item.lucro < 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                        title={item.lucro < 0 ? 'Custo maior que o valor de venda' : undefined}
+                      >
+                        {fmt(item.lucro)}
                       </td>
 
                       {/* TOTAL FATURADO (Calculado) */}
@@ -662,35 +643,25 @@ export default function AdminPage() {
                         {fmt(totalLucroItem)}
                       </td>
 
-                      {/* OBSERVAÇÕES / GAVETA (Input Direto) */}
-                      <td className="py-1.5 px-2 border-r border-neutral-800/50">
-                        <input
-                          type="text"
-                          value={item.observacao || ''}
-                          onChange={(e) => handleCellChange(item.id, 'observacao', e.target.value)}
-                          onBlur={() => handleCellBlur(item.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') e.currentTarget.blur();
-                          }}
-                          placeholder="Anotações de localização..."
-                          className="w-full bg-transparent hover:bg-neutral-950 focus:bg-neutral-950 border border-transparent hover:border-neutral-800 focus:border-neutral-600 rounded-lg px-2.5 py-1 text-xs text-neutral-300 placeholder:text-neutral-600 focus:outline-none transition-all"
-                        />
-                      </td>
-
                       {/* AÇÕES (Vender / Excluir) */}
                       <td className="py-2 px-3 text-center">
                         <div className="flex items-center justify-center gap-1.5">
                           <button
                             onClick={() => handleOpenVendaModal(item)}
-                            disabled={item.estoqueAtual === 0}
-                            className={`p-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
-                              item.estoqueAtual > 0
-                                ? 'bg-emerald-500/20 hover:bg-emerald-500 text-emerald-400 hover:text-neutral-950'
-                                : 'bg-neutral-800 text-neutral-600 cursor-not-allowed'
-                            }`}
-                            title={item.estoqueAtual > 0 ? 'Registrar Venda' : 'Estoque Esgotado'}
+                            className="p-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all bg-emerald-500/20 hover:bg-emerald-500 text-emerald-400 hover:text-neutral-950"
+                            title="Registrar Venda"
                           >
                             <ShoppingBag className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            onClick={() => handleOpenDiminuir(item)}
+                            disabled={item.qtdVendida === 0}
+                            className="p-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500 text-amber-400 hover:text-neutral-950 transition-colors disabled:bg-neutral-800 disabled:text-neutral-600 disabled:cursor-not-allowed"
+                            title={item.qtdVendida > 0 ? 'Diminuir quantidade vendida' : 'Nenhuma venda para diminuir'}
+                            aria-label="Diminuir quantidade vendida"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
                           </button>
 
                           <button
@@ -741,7 +712,7 @@ export default function AdminPage() {
 
             <div>
               <h3 className="font-serif text-xl font-bold text-white tracking-wide">
-                {editingItem ? `Editar Modelo #${editingItem.id}` : 'Cadastrar Novo Modelo no Estoque'}
+                {editingItem ? `Editar Modelo #${editingItem.id}` : 'Cadastrar Novo Modelo'}
               </h3>
               <p className="text-xs text-neutral-400 mt-1">
                 Você também pode editar diretamente em qualquer célula da planilha!
@@ -763,22 +734,7 @@ export default function AdminPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-sky-400 mb-1">
-                    Estoque Atual
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    required
-                    value={formEstoqueAtual}
-                    onChange={(e) => setFormEstoqueAtual(e.target.value)}
-                    placeholder="10"
-                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-sky-500 rounded-xl px-3 py-2.5 text-xs text-sky-300 font-bold focus:outline-none"
-                  />
-                </div>
-
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-neutral-300 mb-1">
                     Valor Un. (R$)
@@ -795,18 +751,30 @@ export default function AdminPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-emerald-400 mb-1">
-                    Lucro Un. (R$)
+                  <label className="block text-xs font-medium text-neutral-300 mb-1">
+                    Custo Un. (R$)
                   </label>
                   <input
                     type="number"
                     step="0.01"
+                    min="0"
                     required
-                    value={formLucro}
-                    onChange={(e) => setFormLucro(e.target.value)}
-                    placeholder="120.00"
-                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-emerald-500 rounded-xl px-3 py-2.5 text-xs text-emerald-400 font-bold focus:outline-none"
+                    value={formCusto}
+                    onChange={(e) => setFormCusto(e.target.value)}
+                    placeholder="70.00"
+                    className="w-full bg-neutral-950 border border-neutral-800 focus:border-[#D4AF37] rounded-xl px-3 py-2.5 text-xs text-white font-bold focus:outline-none"
                   />
+                  {formValor !== '' && formCusto !== '' && (
+                    <p
+                      className={`text-[11px] mt-1 font-medium ${
+                        calcLucro(parseFloat(formValor) || 0, parseFloat(formCusto) || 0) < 0
+                          ? 'text-rose-400'
+                          : 'text-emerald-400'
+                      }`}
+                    >
+                      Lucro: {fmt(calcLucro(parseFloat(formValor) || 0, parseFloat(formCusto) || 0))}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -825,19 +793,6 @@ export default function AdminPage() {
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-neutral-300 mb-1">
-                  Observações
-                </label>
-                <textarea
-                  rows={2}
-                  value={formObservacao}
-                  onChange={(e) => setFormObservacao(e.target.value)}
-                  placeholder="Ex: Localizado na gaveta A2, banho com verniz italiano"
-                  className="w-full bg-neutral-950 border border-neutral-800 focus:border-[#D4AF37] rounded-xl px-4 py-2.5 text-xs text-white placeholder:text-neutral-600 focus:outline-none"
-                />
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-3">
@@ -885,7 +840,7 @@ export default function AdminPage() {
                 <span>•</span>
                 <span>Lucro Un: <strong className="text-emerald-400">{fmt(selectedVendaItem.lucro)}</strong></span>
                 <span>•</span>
-                <span>Estoque: <strong className="text-sky-400">{selectedVendaItem.estoqueAtual} un</strong></span>
+                <span>Já vendidas: <strong className="text-sky-400">{selectedVendaItem.qtdVendida} un</strong></span>
               </p>
             </div>
 
@@ -897,7 +852,6 @@ export default function AdminPage() {
                 <input
                   type="number"
                   min="1"
-                  max={selectedVendaItem.estoqueAtual}
                   required
                   autoFocus
                   value={vendaQtd}
@@ -942,6 +896,94 @@ export default function AdminPage() {
           </div>
         </div>
       )}
+
+      {/* --- MODAL DIMINUIR QUANTIDADE VENDIDA --- */}
+      {diminuirItem && (() => {
+        const maximo = diminuirItem.qtdVendida;
+        const qtd = Math.min(Math.max(1, qtdDiminuir), maximo);
+        const ficaVendido = maximo - qtd;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/80 backdrop-blur-md p-4 animate-in fade-in">
+            <div className="relative w-full max-w-sm bg-neutral-900 border border-neutral-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
+              <button
+                onClick={() => setDiminuirItemId(null)}
+                className="absolute top-4 right-4 p-2 text-neutral-400 hover:text-white rounded-full hover:bg-neutral-800 transition-colors"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+
+              <div className="text-center">
+                <div className="flex items-center justify-center gap-2 text-amber-400 text-xs font-semibold mb-1">
+                  <Minus className="w-4 h-4" />
+                  Diminuir Vendas
+                </div>
+                <h3 className="font-serif text-lg font-bold text-white tracking-wide">
+                  {diminuirItem.nome}
+                </h3>
+                <p className="text-xs text-neutral-400 mt-1">
+                  Vendido até agora: <strong className="text-white">{maximo} un</strong>
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-neutral-300 text-center">Quantas unidades tirar?</p>
+                <div className="flex items-center justify-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setQtdDiminuir(qtd - 1)}
+                    disabled={qtd <= 1}
+                    className="w-12 h-12 rounded-2xl bg-neutral-800 hover:bg-neutral-700 text-white flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                    aria-label="Tirar menos"
+                  >
+                    <Minus className="w-5 h-5" />
+                  </button>
+
+                  <span className="w-16 text-center text-4xl font-bold text-amber-400 font-mono" aria-live="polite">
+                    {qtd}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setQtdDiminuir(qtd + 1)}
+                    disabled={qtd >= maximo}
+                    className="w-12 h-12 rounded-2xl bg-neutral-800 hover:bg-neutral-700 text-white flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+                    aria-label="Tirar mais"
+                  >
+                    <Plus className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 flex items-center justify-between">
+                <span className="text-xs text-neutral-400">Vai ficar:</span>
+                <span className="text-base font-bold text-white font-mono">
+                  {maximo} → <span className="text-emerald-400">{ficaVendido} un</span>
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setDiminuirItemId(null)}
+                  className="w-1/2 py-3 rounded-xl border border-neutral-800 text-neutral-400 hover:text-white text-xs font-medium transition-colors"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDiminuir}
+                  disabled={isSaving}
+                  className="w-1/2 py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-neutral-950 font-bold text-xs transition-all active:scale-95 disabled:opacity-50 disabled:cursor-wait"
+                >
+                  Tirar {qtd} un
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
