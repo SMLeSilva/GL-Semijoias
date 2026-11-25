@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { Lock, X, KeyRound, AlertCircle, Sparkles } from 'lucide-react';
-import { loginAdmin } from '@/lib/adminStorage';
+import { loginAdmin, isAdminPinConfigured } from '@/lib/adminStorage';
 import { useRouter } from 'next/navigation';
 
 interface AdminLoginModalProps {
@@ -104,7 +104,11 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({ isOpen, onClos
           {error && (
             <div className="flex items-center gap-2 text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 px-3 py-2 rounded-lg animate-in fade-in">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>PIN incorreto. Tente novamente.</span>
+              <span>
+                {isAdminPinConfigured()
+                  ? 'PIN incorreto. Tente novamente.'
+                  : 'PIN de administrador não configurado (NEXT_PUBLIC_ADMIN_PIN).'}
+              </span>
             </div>
           )}
 

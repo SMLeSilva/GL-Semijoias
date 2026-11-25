@@ -3,8 +3,8 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { isAdminAuthenticated, logoutAdmin, loginAdmin } from '@/lib/adminStorage';
-import { ShieldCheck, LogOut, ArrowLeft, Lock, KeyRound, Sparkles } from 'lucide-react';
+import { isAdminAuthenticated, isAdminPinConfigured, logoutAdmin, loginAdmin } from '@/lib/adminStorage';
+import { ShieldCheck, LogOut, ArrowLeft, Lock, KeyRound, Sparkles, AlertTriangle } from 'lucide-react';
 import { brandConfig } from '@/data/brand';
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
@@ -61,6 +61,19 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </p>
           </div>
 
+          {!isAdminPinConfigured() ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 text-left text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 px-4 py-3 rounded-xl"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                O PIN de administrador não está configurado. Defina a variável
+                <code className="mx-1 text-amber-200">NEXT_PUBLIC_ADMIN_PIN</code>
+                (na Vercel: Settings → Environment Variables) e faça um Redeploy.
+              </span>
+            </div>
+          ) : (
           <form onSubmit={handleInlineLogin} className="space-y-4">
             <div>
               <div className="relative">
@@ -87,6 +100,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
               Entrar no Painel
             </button>
           </form>
+          )}
 
           <div className="pt-4 border-t border-neutral-800 flex items-center justify-center">
             <Link

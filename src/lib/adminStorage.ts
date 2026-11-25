@@ -1,233 +1,165 @@
-import { ItemVenda, ResumoFinanceiro, StatusPagamento, RegistroVenda } from '@/types/admin';
+import { ItemVenda, ResumoFinanceiro, RegistroVenda } from '@/types/admin';
+import { getCategoryBySlug } from '@/data/categories';
 import { supabase, isSupabaseConfigured, mapRowToItemVenda, mapItemVendaToRow, ProdutoRow } from './supabase';
 
-const STORAGE_KEY_ITEMS = 'semijoias_admin_items_v4';
 const STORAGE_KEY_AUTH = 'semijoias_admin_auth';
 
-const DEFAULT_PIN = process.env.NEXT_PUBLIC_ADMIN_PIN || '1234';
-
-// Sementes de dados iniciais para cada Modelo de Produto
-export const INITIAL_ITEMS: ItemVenda[] = [];
+const FIRST_ID = 101;
+const MAX_INSERT_ATTEMPTS = 3;
 
 function isBrowser(): boolean {
   return typeof window !== 'undefined';
 }
 
-/* --- Leitura e Escrita Local (Fallback e Cache Rápido) --- */
+/* --- Erros do Supabase --- */
 
-export function getAdminItems(): ItemVenda[] {
-  if (!isBrowser()) return INITIAL_ITEMS;
+export type SupabaseErrorKind = 'not_configured' | 'connection' | 'missing_table' | 'permission' | 'unknown';
 
-  try {
-    const data = localStorage.getItem(STORAGE_KEY_ITEMS);
-    if (!data) {
-      localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(INITIAL_ITEMS));
-      return INITIAL_ITEMS;
-    }
-    return JSON.parse(data);
-  } catch (error) {
-    console.error('Erro ao ler itens do cache local:', error);
-    return INITIAL_ITEMS;
+// Erro com mensagem já pronta para exibir ao usuário
+export class SupabaseError extends Error {
+  constructor(public kind: SupabaseErrorKind, message: string, public code = '') {
+    super(message);
+    this.name = 'SupabaseError';
   }
 }
 
-export function saveAdminItems(items: ItemVenda[]): void {
-  if (!isBrowser()) return;
-  try {
-    localStorage.setItem(STORAGE_KEY_ITEMS, JSON.stringify(items));
-  } catch (error) {
-    console.error('Erro ao salvar itens no cache local:', error);
+type PostgrestLikeError = { code?: string; message?: string };
+
+function toSupabaseError(action: string, error: PostgrestLikeError | unknown): SupabaseError {
+  const err = (error ?? {}) as PostgrestLikeError;
+  const code = err.code ?? '';
+  const message = err.message ?? String(error);
+
+  if (/fetch failed|failed to fetch|network|ENOTFOUND|ECONNREFUSED|timeout/i.test(message)) {
+    return new SupabaseError(
+      'connection',
+      `Sem conexão com o banco de dados ao ${action}. Verifique sua internet e se o projeto Supabase está ativo.`
+    );
   }
+  if (code === '42P01' || code === 'PGRST205') {
+    return new SupabaseError(
+      'missing_table',
+      `A tabela "produtos" não existe no Supabase. Crie a tabela antes de usar o painel.`
+    );
+  }
+  if (code === '42501' || /row-level security|permission denied/i.test(message)) {
+    return new SupabaseError(
+      'permission',
+      `O Supabase recusou a operação ao ${action} (permissão/RLS). Verifique as políticas da tabela "produtos".`
+    );
+  }
+  return new SupabaseError('unknown', `Erro ao ${action}: ${message}`, code);
 }
 
-/* --- Operações Integradas com Supabase (com fallback) --- */
-
-export async function fetchAdminItemsAsync(): Promise<{ items: ItemVenda[]; isSupabase: boolean }> {
+function requireSupabase() {
   if (!supabase || !isSupabaseConfigured) {
-    return { items: getAdminItems(), isSupabase: false };
+    throw new SupabaseError(
+      'not_configured',
+      'Supabase não configurado. Defina NEXT_PUBLIC_SUPABASE_URL e NEXT_PUBLIC_SUPABASE_ANON_KEY nas variáveis de ambiente (na Vercel, faça um Redeploy depois).'
+    );
   }
+  return supabase;
+}
 
+// Executa uma consulta e converte qualquer falha (inclusive de rede) em SupabaseError
+async function run<T extends { error: PostgrestLikeError | null }>(
+  action: string,
+  query: () => PromiseLike<T>
+): Promise<T> {
+  let result: T;
   try {
-    const { data, error } = await supabase
-      .from('produtos')
-      .select('*')
-      .order('id', { ascending: false });
-
-    if (error) {
-      console.warn('Erro ao consultar Supabase, usando cache local:', error.message);
-      return { items: getAdminItems(), isSupabase: false };
-    }
-
-    if (data && data.length > 0) {
-      const items = data.map((row: ProdutoRow) => mapRowToItemVenda(row));
-      saveAdminItems(items); // Sincroniza cache local
-      return { items, isSupabase: true };
-    }
-
-    // Se a tabela estiver vazia, faz o seed inicial
-    const seedRows = INITIAL_ITEMS.map(mapItemVendaToRow);
-    const { error: insertError } = await supabase.from('produtos').insert(seedRows);
-    if (!insertError) {
-      saveAdminItems(INITIAL_ITEMS);
-      return { items: INITIAL_ITEMS, isSupabase: true };
-    }
-
-    return { items: getAdminItems(), isSupabase: false };
+    result = await query();
   } catch (err) {
-    console.error('Exceção ao buscar produtos do Supabase:', err);
-    return { items: getAdminItems(), isSupabase: false };
+    throw toSupabaseError(action, err);
   }
+  if (result.error) throw toSupabaseError(action, result.error);
+  return result;
+}
+
+/* --- Normalização --- */
+
+// Preenche o nome da categoria a partir do slug, para nunca salvar vazio
+function normalizeItem(item: ItemVenda): ItemVenda {
+  const category = item.categorySlug ? getCategoryBySlug(item.categorySlug) : undefined;
+  return {
+    ...item,
+    custo: item.custo ?? item.valor - item.lucro,
+    categoryName: category?.name ?? item.categoryName ?? '',
+  };
+}
+
+/* --- Operações (Supabase é a única fonte de dados) ---
+ * Todas lançam SupabaseError com mensagem amigável quando falham.
+ */
+
+export async function fetchAdminItemsAsync(): Promise<ItemVenda[]> {
+  const db = requireSupabase();
+  const { data } = await run('carregar os produtos', () =>
+    db.from('produtos').select('*').order('id', { ascending: false })
+  );
+  return ((data ?? []) as ProdutoRow[]).map(mapRowToItemVenda);
+}
+
+async function getNextId(): Promise<number> {
+  const db = requireSupabase();
+  const { data } = await run('gerar o código do produto', () =>
+    db.from('produtos').select('id').order('id', { ascending: false }).limit(1)
+  );
+  const rows = (data ?? []) as { id: number }[];
+  return rows.length > 0 ? Number(rows[0].id) + 1 : FIRST_ID;
 }
 
 export async function addAdminItemAsync(
   newItem: Omit<ItemVenda, 'id' | 'qtdVendida' | 'valorPago'>
 ): Promise<ItemVenda> {
-  const items = getAdminItems();
-  const nextId = items.length > 0 ? Math.max(...items.map((i) => i.id)) + 1 : 101;
-  const item: ItemVenda = {
+  const db = requireSupabase();
+  const base = {
     ...newItem,
-    id: nextId,
     estoqueAtual: newItem.estoqueAtual ?? 1,
     qtdVendida: 0,
     valorPago: 0,
     historicoVendas: [],
-    custo: newItem.custo ?? (newItem.valor - newItem.lucro),
   };
 
-  const updated = [item, ...items];
-  saveAdminItems(updated);
-
-  if (supabase && isSupabaseConfigured) {
+  // O código é calculado a partir do maior código no banco. Se outro
+  // aparelho cadastrar ao mesmo tempo e o código colidir, tenta o próximo.
+  for (let attempt = 1; ; attempt++) {
+    const item = normalizeItem({ ...base, id: await getNextId() });
     try {
-      const row = mapItemVendaToRow(item);
-      const { error } = await supabase.from('produtos').insert([row]);
-      if (error) {
-        console.error('Erro ao inserir item no Supabase:', error.message);
-      }
+      await run('cadastrar o produto', () => db.from('produtos').insert([mapItemVendaToRow(item)]));
+      return item;
     } catch (err) {
-      console.error('Erro ao conectar ao Supabase para inserção:', err);
+      const isDuplicateId = err instanceof SupabaseError && err.code === '23505';
+      if (!isDuplicateId || attempt >= MAX_INSERT_ATTEMPTS) throw err;
     }
   }
-
-  return item;
 }
 
-export async function updateAdminItemAsync(updatedItem: ItemVenda): Promise<void> {
-  const items = getAdminItems();
-  const index = items.findIndex((i) => i.id === updatedItem.id);
-  const normalizedItem: ItemVenda = {
-    ...updatedItem,
-    custo: updatedItem.custo ?? (updatedItem.valor - updatedItem.lucro),
-  };
-
-  if (index !== -1) {
-    items[index] = normalizedItem;
-    saveAdminItems(items);
-  }
-
-  if (supabase && isSupabaseConfigured) {
-    try {
-      const row = mapItemVendaToRow(normalizedItem);
-      const { error } = await supabase
-        .from('produtos')
-        .update(row)
-        .eq('id', normalizedItem.id);
-      if (error) {
-        console.error('Erro ao atualizar item no Supabase:', error.message);
-      }
-    } catch (err) {
-      console.error('Erro ao conectar ao Supabase para atualização:', err);
-    }
-  }
+export async function updateAdminItemAsync(updatedItem: ItemVenda): Promise<ItemVenda> {
+  const db = requireSupabase();
+  const item = normalizeItem(updatedItem);
+  await run('salvar a alteração', () =>
+    db.from('produtos').update(mapItemVendaToRow(item)).eq('id', item.id)
+  );
+  return item;
 }
 
 export async function deleteAdminItemAsync(id: number): Promise<void> {
-  const items = getAdminItems();
-  const updated = items.filter((i) => i.id !== id);
-  saveAdminItems(updated);
-
-  if (supabase && isSupabaseConfigured) {
-    try {
-      const { error } = await supabase.from('produtos').delete().eq('id', id);
-      if (error) {
-        console.error('Erro ao deletar item no Supabase:', error.message);
-      }
-    } catch (err) {
-      console.error('Erro ao conectar ao Supabase para exclusão:', err);
-    }
-  }
-}
-
-// Versões síncronas legadas para compatibilidade
-export function addAdminItem(newItem: Omit<ItemVenda, 'id' | 'qtdVendida' | 'valorPago'>): ItemVenda {
-  const items = getAdminItems();
-  const nextId = items.length > 0 ? Math.max(...items.map((i) => i.id)) + 1 : 101;
-  const item: ItemVenda = {
-    ...newItem,
-    id: nextId,
-    estoqueAtual: newItem.estoqueAtual ?? 1,
-    qtdVendida: 0,
-    valorPago: 0,
-    historicoVendas: [],
-    custo: newItem.custo ?? (newItem.valor - newItem.lucro),
-  };
-  const updated = [item, ...items];
-  saveAdminItems(updated);
-  if (supabase && isSupabaseConfigured) {
-    supabase.from('produtos').insert([mapItemVendaToRow(item)]).then();
-  }
-  return item;
-}
-
-export function updateAdminItem(updatedItem: ItemVenda): void {
-  const items = getAdminItems();
-  const index = items.findIndex((i) => i.id === updatedItem.id);
-  if (index !== -1) {
-    const item = {
-      ...updatedItem,
-      custo: updatedItem.custo ?? (updatedItem.valor - updatedItem.lucro),
-    };
-    items[index] = item;
-    saveAdminItems(items);
-    if (supabase && isSupabaseConfigured) {
-      supabase.from('produtos').update(mapItemVendaToRow(item)).eq('id', item.id).then();
-    }
-  }
-}
-
-export function deleteAdminItem(id: number): void {
-  const items = getAdminItems();
-  const updated = items.filter((i) => i.id !== id);
-  saveAdminItems(updated);
-  if (supabase && isSupabaseConfigured) {
-    supabase.from('produtos').delete().eq('id', id).then();
-  }
-}
-
-export function importAdminItems(newItems: ItemVenda[]): void {
-  saveAdminItems(newItems);
-  if (supabase && isSupabaseConfigured) {
-    const rows = newItems.map(mapItemVendaToRow);
-    supabase.from('produtos').upsert(rows).then();
-  }
+  const db = requireSupabase();
+  await run('excluir o produto', () => db.from('produtos').delete().eq('id', id));
 }
 
 // Registrar uma nova venda de X unidades de uma peça
 export async function registrarVendaAsync(
-  itemId: number,
+  item: ItemVenda,
   qtdAVender: number,
   dataVenda?: string
-): Promise<void> {
-  const items = getAdminItems();
-  const index = items.findIndex((i) => i.id === itemId);
-  if (index === -1) return;
-
-  const item = items[index];
+): Promise<ItemVenda> {
   const totalVenda = qtdAVender * item.valor;
   const dataHoje = dataVenda || new Date().toISOString().split('T')[0];
 
   const novaTransacao: RegistroVenda = {
-    id: `v-${itemId}-${Date.now()}`,
+    id: `v-${item.id}-${Date.now()}`,
     dataVenda: dataHoje,
     quantidade: qtdAVender,
     valorTotal: totalVenda,
@@ -236,38 +168,13 @@ export async function registrarVendaAsync(
     valorPago: totalVenda,
   };
 
-  const estoqueAtual = Math.max(0, item.estoqueAtual - qtdAVender);
-  const qtdVendida = item.qtdVendida + qtdAVender;
-  const novoValorPago = (item.valorPago || 0) + totalVenda;
-  const historico = [novaTransacao, ...(item.historicoVendas || [])];
-
-  const updatedItem: ItemVenda = {
+  return updateAdminItemAsync({
     ...item,
-    estoqueAtual,
-    qtdVendida,
-    valorPago: novoValorPago,
-    historicoVendas: historico,
-  };
-
-  items[index] = updatedItem;
-  saveAdminItems(items);
-
-  if (supabase && isSupabaseConfigured) {
-    try {
-      const row = mapItemVendaToRow(updatedItem);
-      await supabase.from('produtos').update(row).eq('id', itemId);
-    } catch (err) {
-      console.error('Erro ao salvar venda no Supabase:', err);
-    }
-  }
-}
-
-export function registrarVenda(
-  itemId: number,
-  qtdAVender: number,
-  dataVenda?: string
-): void {
-  registrarVendaAsync(itemId, qtdAVender, dataVenda).then();
+    estoqueAtual: Math.max(0, item.estoqueAtual - qtdAVender),
+    qtdVendida: item.qtdVendida + qtdAVender,
+    valorPago: (item.valorPago || 0) + totalVenda,
+    historicoVendas: [novaTransacao, ...(item.historicoVendas || [])],
+  });
 }
 
 export function calculateResumoFinanceiro(items: ItemVenda[]): ResumoFinanceiro {
@@ -299,23 +206,41 @@ export function calculateResumoFinanceiro(items: ItemVenda[]): ResumoFinanceiro 
 }
 
 /* --- Autenticação & PIN --- */
+// Não há PIN padrão: sem NEXT_PUBLIC_ADMIN_PIN definido, ninguém entra.
 
-export function getAdminPin(): string {
-  return process.env.NEXT_PUBLIC_ADMIN_PIN || DEFAULT_PIN;
+function getAdminPin(): string {
+  return (process.env.NEXT_PUBLIC_ADMIN_PIN || '').trim();
+}
+
+export function isAdminPinConfigured(): boolean {
+  return getAdminPin().length > 0;
+}
+
+// localStorage pode lançar erro (modo privado, armazenamento bloqueado);
+// nesses casos o login segue funcionando só com o cookie.
+function safeStorage(action: (storage: Storage) => void): void {
+  try {
+    action(localStorage);
+  } catch (err) {
+    console.warn('localStorage indisponível:', err);
+  }
 }
 
 export function isAdminAuthenticated(): boolean {
-  if (!isBrowser()) return false;
-  const auth = localStorage.getItem(STORAGE_KEY_AUTH);
+  if (!isBrowser() || !isAdminPinConfigured()) return false;
+  let auth: string | null = null;
+  safeStorage((s) => {
+    auth = s.getItem(STORAGE_KEY_AUTH);
+  });
   if (auth === 'true') return true;
   return document.cookie.includes('semijoias_admin_auth=true');
 }
 
 export function loginAdmin(pinInput: string): boolean {
-  const currentPin = getAdminPin();
-  if (pinInput.trim() === currentPin.trim()) {
+  if (!isAdminPinConfigured()) return false;
+  if (pinInput.trim() === getAdminPin()) {
     if (isBrowser()) {
-      localStorage.setItem(STORAGE_KEY_AUTH, 'true');
+      safeStorage((s) => s.setItem(STORAGE_KEY_AUTH, 'true'));
       document.cookie = 'semijoias_admin_auth=true; path=/; max-age=86400';
     }
     return true;
@@ -325,6 +250,6 @@ export function loginAdmin(pinInput: string): boolean {
 
 export function logoutAdmin(): void {
   if (!isBrowser()) return;
-  localStorage.removeItem(STORAGE_KEY_AUTH);
+  safeStorage((s) => s.removeItem(STORAGE_KEY_AUTH));
   document.cookie = 'semijoias_admin_auth=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
 }

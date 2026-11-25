@@ -6,15 +6,14 @@ import {
   ResumoFinanceiro,
 } from '@/types/admin';
 import {
-  getAdminItems,
   fetchAdminItemsAsync,
-  addAdminItem,
-  updateAdminItem,
-  deleteAdminItem,
-  importAdminItems,
-  registrarVenda,
+  addAdminItemAsync,
+  updateAdminItemAsync,
+  deleteAdminItemAsync,
+  registrarVendaAsync,
   calculateResumoFinanceiro,
 } from '@/lib/adminStorage';
+import { categories } from '@/data/categories';
 import {
   DollarSign,
   TrendingUp,
@@ -29,18 +28,31 @@ import {
   Sparkles,
   Boxes,
   CheckCircle2,
+  AlertTriangle,
   Table,
   Calculator,
   Database,
   Cloud,
+  WifiOff,
 } from 'lucide-react';
+
+type Toast = { message: string; type: 'success' | 'error' };
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : 'Erro inesperado ao salvar.';
+}
 
 export default function AdminPage() {
   const [items, setItems] = useState<ItemVenda[]>([]);
   const [search, setSearch] = useState('');
   const [filterEstoque, setFilterEstoque] = useState<'TODOS' | 'DISPONIVEL' | 'ESGOTADO'>('TODOS');
-  const [saveToast, setSaveToast] = useState<string | null>(null);
-  const [isSupabaseLive, setIsSupabaseLive] = useState<boolean>(false);
+  const [saveToast, setSaveToast] = useState<Toast | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Linhas com edição digitada ainda não gravada (gravação acontece ao sair do campo)
+  const dirtyIdsRef = useRef<Set<number>>(new Set());
+  // Mensagem de erro quando não foi possível carregar do Supabase
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   // Modais
@@ -61,18 +73,17 @@ export default function AdminPage() {
   // Form de Registrar Venda
   const [vendaQtd, setVendaQtd] = useState('1');
 
-  // Ref de Input para Import CSV
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const loadData = async () => {
+  // Retorna true se carregou do Supabase com sucesso
+  const loadData = async (): Promise<boolean> => {
     setIsLoading(true);
     try {
-      const { items: loadedItems, isSupabase } = await fetchAdminItemsAsync();
-      setItems(loadedItems);
-      setIsSupabaseLive(isSupabase);
+      setItems(await fetchAdminItemsAsync());
+      setLoadError(null);
+      return true;
     } catch (err) {
-      setItems(getAdminItems());
-      setIsSupabaseLive(false);
+      setItems([]);
+      setLoadError(errorMessage(err));
+      return false;
     } finally {
       setIsLoading(false);
     }
@@ -82,16 +93,24 @@ export default function AdminPage() {
     loadData();
   }, []);
 
-  const refreshData = () => {
-    loadData();
-    showToast('Dados sincronizados!');
+  const refreshData = async () => {
+    if (await loadData()) showToast('Dados sincronizados!');
   };
 
-  const showToast = (message: string) => {
-    setSaveToast(message);
-    setTimeout(() => {
-      setSaveToast(null);
-    }, 2500);
+  const showToast = (message: string, type: Toast['type'] = 'success') => {
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    setSaveToast({ message, type });
+    toastTimeoutRef.current = setTimeout(
+      () => setSaveToast(null),
+      type === 'error' ? 6000 : 2500
+    );
+  };
+
+  // Quando uma gravação falha, avisa e recarrega do banco para a tela
+  // não mostrar um dado que não foi salvo.
+  const handleSaveError = async (err: unknown) => {
+    showToast(errorMessage(err), 'error');
+    await loadData();
   };
 
   const resumo: ResumoFinanceiro = useMemo(() => {
@@ -114,125 +133,67 @@ export default function AdminPage() {
   }, [items, search, filterEstoque]);
 
   // --- Handlers de Edição Direta estilo Excel ---
+  // Digitar só altera a tela; a gravação acontece ao sair do campo (ou Enter).
+  const applyCellChange = (item: ItemVenda, field: keyof ItemVenda, value: any): ItemVenda => {
+    const newItem = { ...item, [field]: value };
+    // Recalcular custo se valor ou lucro mudar
+    if (field === 'valor' || field === 'lucro') {
+      newItem.custo = Math.max(0, newItem.valor - newItem.lucro);
+    }
+    return newItem;
+  };
+
   const handleCellChange = (id: number, field: keyof ItemVenda, value: any) => {
-    setItems((prevItems) => {
-      const updated = prevItems.map((item) => {
-        if (item.id === id) {
-          const newItem = { ...item, [field]: value };
-          // Recalcular custo se valor ou lucro mudar
-          if (field === 'valor' || field === 'lucro') {
-            const val = field === 'valor' ? Number(value) : item.valor;
-            const luc = field === 'lucro' ? Number(value) : item.lucro;
-            newItem.custo = Math.max(0, val - luc);
-          }
-          updateAdminItem(newItem);
-          return newItem;
-        }
-        return item;
+    dirtyIdsRef.current.add(id);
+    setItems((prevItems) =>
+      prevItems.map((item) => (item.id === id ? applyCellChange(item, field, value) : item))
+    );
+  };
+
+  const persistItem = async (item: ItemVenda) => {
+    try {
+      const saved = await updateAdminItemAsync(item);
+      setItems((prevItems) => prevItems.map((i) => (i.id === saved.id ? saved : i)));
+      showToast('Alteração salva ✓');
+    } catch (err) {
+      await handleSaveError(err);
+    }
+  };
+
+  const handleCellBlur = (id: number) => {
+    if (!dirtyIdsRef.current.has(id)) return;
+    dirtyIdsRef.current.delete(id);
+    const item = items.find((i) => i.id === id);
+    if (item) persistItem(item);
+  };
+
+  // Selects gravam na hora, pois a escolha já é a ação final
+  const handleSelectChange = (item: ItemVenda, field: keyof ItemVenda, value: any) => {
+    const newItem = applyCellChange(item, field, value);
+    setItems((prevItems) => prevItems.map((i) => (i.id === item.id ? newItem : i)));
+    persistItem(newItem);
+  };
+
+  const handleAddQuickRow = async () => {
+    if (isSaving) return;
+    setIsSaving(true);
+    try {
+      const newItem = await addAdminItemAsync({
+        nome: 'Novo Modelo (Edite aqui)',
+        valor: 100.00,
+        lucro: 50.00,
+        estoqueAtual: 5,
+        custo: 50.00,
+        observacao: '',
+        categorySlug: 'brincos',
       });
-      return updated;
-    });
-    showToast('Alteração salva ✓');
-  };
-
-  const handleAddQuickRow = () => {
-    const newItem = addAdminItem({
-      nome: 'Novo Modelo (Edite aqui)',
-      valor: 100.00,
-      lucro: 50.00,
-      estoqueAtual: 5,
-      custo: 50.00,
-      observacao: '',
-      categorySlug: 'brincos',
-    });
-    refreshData();
-    showToast(`Nova linha #${newItem.id} adicionada!`);
-  };
-
-  // Exportar para CSV (Excel UTF-8 com BOM)
-  const handleExportCSV = () => {
-    const headers = ['Código', 'Nome', 'Categoria', 'Estoque', 'QtdVendida', 'ValorUnitario', 'LucroUnitario', 'CustoUnitario', 'Observacao'];
-    const rows = items.map((i) => [
-      i.id,
-      `"${(i.nome || '').replace(/"/g, '""')}"`,
-      `"${i.categorySlug || 'brincos'}"`,
-      i.estoqueAtual,
-      i.qtdVendida,
-      i.valor,
-      i.lucro,
-      i.custo ?? (i.valor - i.lucro),
-      `"${(i.observacao || '').replace(/"/g, '""')}"`,
-    ]);
-
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `semijoias_estoque_${new Date().toISOString().split('T')[0]}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showToast('Planilha CSV baixada para Excel!');
-  };
-
-  // Importar de CSV
-  const handleImportCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const text = evt.target?.result as string;
-        if (!text) return;
-
-        const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
-        if (lines.length <= 1) return;
-
-        const separator = lines[0].includes(';') ? ';' : ',';
-        const importedItems: ItemVenda[] = [];
-
-        for (let i = 1; i < lines.length; i++) {
-          const cols = lines[i].split(separator).map((c) => c.trim().replace(/^"|"$/g, ''));
-          if (cols.length < 2) continue;
-
-          const id = parseInt(cols[0], 10) || (100 + i);
-          const nome = cols[1] || `Produto ${id}`;
-          const categorySlug = cols[2] || 'brincos';
-          const estoqueAtual = parseInt(cols[3], 10) || 0;
-          const qtdVendida = parseInt(cols[4], 10) || 0;
-          const valor = parseFloat(cols[5]?.replace(',', '.')) || 0;
-          const lucro = parseFloat(cols[6]?.replace(',', '.')) || 0;
-          const custo = cols[7] ? parseFloat(cols[7].replace(',', '.')) : (valor - lucro);
-          const observacao = cols[8] || '';
-
-          importedItems.push({
-            id,
-            nome,
-            categorySlug,
-            estoqueAtual,
-            qtdVendida,
-            valor,
-            lucro,
-            custo,
-            valorPago: qtdVendida * valor,
-            observacao,
-            historicoVendas: [],
-          });
-        }
-
-        if (importedItems.length > 0) {
-          importAdminItems(importedItems);
-          refreshData();
-          showToast(`${importedItems.length} modelos importados do CSV!`);
-        }
-      } catch (err) {
-        alert('Erro ao processar arquivo CSV. Certifique-se de que é uma planilha CSV válida.');
-      }
-    };
-    reader.readAsText(file, 'UTF-8');
-    if (e.target) e.target.value = '';
+      setItems((prevItems) => [newItem, ...prevItems]);
+      showToast(`Nova linha #${newItem.id} adicionada!`);
+    } catch (err) {
+      await handleSaveError(err);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   // --- Handlers do Modal Tradicional ---
@@ -247,47 +208,60 @@ export default function AdminPage() {
     setIsItemModalOpen(true);
   };
 
-  const handleSaveItem = (e: React.FormEvent) => {
+  const handleSaveItem = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving) return;
+
     const val = parseFloat(formValor) || 0;
     const luc = parseFloat(formLucro) || 0;
     const est = parseInt(formEstoqueAtual, 10) || 0;
     const cus = val - luc;
 
-    if (editingItem) {
-      updateAdminItem({
-        ...editingItem,
-        nome: formNome,
-        valor: val,
-        lucro: luc,
-        estoqueAtual: est,
-        custo: cus,
-        observacao: formObservacao,
-        categorySlug: formCategorySlug,
-      });
-      showToast('Modelo atualizado!');
-    } else {
-      addAdminItem({
-        nome: formNome,
-        valor: val,
-        lucro: luc,
-        estoqueAtual: est,
-        custo: cus,
-        observacao: formObservacao,
-        categorySlug: formCategorySlug,
-      });
-      showToast('Novo modelo cadastrado!');
+    setIsSaving(true);
+    try {
+      if (editingItem) {
+        const saved = await updateAdminItemAsync({
+          ...editingItem,
+          nome: formNome,
+          valor: val,
+          lucro: luc,
+          estoqueAtual: est,
+          custo: cus,
+          observacao: formObservacao,
+          categorySlug: formCategorySlug,
+        });
+        setItems((prevItems) => prevItems.map((i) => (i.id === saved.id ? saved : i)));
+        showToast('Modelo atualizado!');
+      } else {
+        const created = await addAdminItemAsync({
+          nome: formNome,
+          valor: val,
+          lucro: luc,
+          estoqueAtual: est,
+          custo: cus,
+          observacao: formObservacao,
+          categorySlug: formCategorySlug,
+        });
+        setItems((prevItems) => [created, ...prevItems]);
+        showToast('Novo modelo cadastrado!');
+      }
+      setIsItemModalOpen(false);
+    } catch (err) {
+      // Mantém o modal aberto para o usuário não perder o que digitou
+      showToast(errorMessage(err), 'error');
+    } finally {
+      setIsSaving(false);
     }
-
-    setIsItemModalOpen(false);
-    refreshData();
   };
 
-  const handleDelete = (id: number) => {
-    if (confirm(`Tem certeza que deseja excluir o modelo #${id}?`)) {
-      deleteAdminItem(id);
-      refreshData();
+  const handleDelete = async (id: number) => {
+    if (!confirm(`Tem certeza que deseja excluir o modelo #${id}?`)) return;
+    try {
+      await deleteAdminItemAsync(id);
+      setItems((prevItems) => prevItems.filter((i) => i.id !== id));
       showToast(`Modelo #${id} excluído.`);
+    } catch (err) {
+      await handleSaveError(err);
     }
   };
 
@@ -298,21 +272,30 @@ export default function AdminPage() {
     setIsVendaModalOpen(true);
   };
 
-  const handleSaveVenda = (e: React.FormEvent) => {
+  const handleSaveVenda = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedVendaItem) return;
+    if (!selectedVendaItem || isSaving) return;
 
+    // Usa a versão mais recente da linha (pode ter sido editada após abrir o modal)
+    const item = items.find((i) => i.id === selectedVendaItem.id) ?? selectedVendaItem;
     const q = parseInt(vendaQtd, 10) || 1;
 
-    if (q > selectedVendaItem.estoqueAtual) {
-      alert(`Quantidade a vender (${q}) maior do que o estoque disponível (${selectedVendaItem.estoqueAtual})!`);
+    if (q > item.estoqueAtual) {
+      alert(`Quantidade a vender (${q}) maior do que o estoque disponível (${item.estoqueAtual})!`);
       return;
     }
 
-    registrarVenda(selectedVendaItem.id, q);
-    setIsVendaModalOpen(false);
-    refreshData();
-    showToast(`Venda de ${q} un gravada no histórico!`);
+    setIsSaving(true);
+    try {
+      const saved = await registrarVendaAsync(item, q);
+      setItems((prevItems) => prevItems.map((i) => (i.id === saved.id ? saved : i)));
+      setIsVendaModalOpen(false);
+      showToast(`Venda de ${q} un gravada no histórico!`);
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const fmt = (v: number) =>
@@ -327,10 +310,20 @@ export default function AdminPage() {
     <div className="space-y-8 animate-in fade-in duration-300">
       {/* Toast flutuante de confirmação estilo Excel */}
       {saveToast && (
-        <div className="fixed top-20 right-6 z-50 bg-emerald-500 text-neutral-950 px-4 py-2.5 rounded-xl font-bold text-xs shadow-2xl flex items-center gap-2 animate-bounce">
-          <CheckCircle2 className="w-4 h-4" />
-          <span>{saveToast}</span>
-        </div>
+        saveToast.type === 'error' ? (
+          <div
+            role="alert"
+            className="fixed top-20 right-6 z-[60] max-w-sm bg-rose-500 text-white px-4 py-2.5 rounded-xl font-bold text-xs shadow-2xl flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{saveToast.message}</span>
+          </div>
+        ) : (
+          <div className="fixed top-20 right-6 z-[60] bg-emerald-500 text-neutral-950 px-4 py-2.5 rounded-xl font-bold text-xs shadow-2xl flex items-center gap-2 animate-bounce">
+            <CheckCircle2 className="w-4 h-4" />
+            <span>{saveToast.message}</span>
+          </div>
+        )
       )}
 
       {/* Cabeçalho Principal */}
@@ -342,15 +335,20 @@ export default function AdminPage() {
               <Sparkles className="w-6 h-6 text-[#D4AF37]" />
             </h1>
 
-            {isSupabaseLive ? (
+            {isLoading ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-neutral-800 text-neutral-400 border border-neutral-700">
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-400 animate-pulse" />
+                Conectando...
+              </span>
+            ) : loadError ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-rose-500/10 text-rose-400 border border-rose-500/20">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                Sem conexão com o banco
+              </span>
+            ) : (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 Supabase Conectado
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                Modo Local (Cache)
               </span>
             )}
           </div>
@@ -363,7 +361,8 @@ export default function AdminPage() {
           {/* Botão Adicionar Modelo */}
           <button
             onClick={handleAddQuickRow}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs transition-all shadow-md active:scale-95"
+            disabled={isSaving || isLoading || !!loadError}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs transition-all shadow-md active:scale-95 disabled:opacity-50 disabled:cursor-wait"
             title="Inserir novo modelo na tabela"
           >
             <Plus className="w-4 h-4" />
@@ -373,14 +372,46 @@ export default function AdminPage() {
           {/* Atualizar / Recarregar */}
           <button
             onClick={refreshData}
-            className="p-2 rounded-xl border border-neutral-800 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 transition-colors"
+            disabled={isLoading}
+            className="p-2 rounded-xl border border-neutral-800 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 transition-colors disabled:opacity-50"
             title="Atualizar Dados"
           >
-            <RefreshCw className="w-4 h-4" />
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
+      {loadError ? (
+        /* Falha ao conectar ao Supabase: não mostra dados desatualizados */
+        <div
+          role="alert"
+          className="bg-neutral-900 border border-rose-500/30 rounded-2xl p-8 sm:p-10 text-center space-y-4"
+        >
+          <div className="mx-auto w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center justify-center">
+            <WifiOff className="w-7 h-7" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="font-serif text-xl font-bold text-white">
+              Não foi possível carregar o estoque
+            </h2>
+            <p className="text-sm text-neutral-400 max-w-lg mx-auto">{loadError}</p>
+          </div>
+          <button
+            onClick={() => loadData()}
+            disabled={isLoading}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#D4AF37] hover:bg-[#c49f27] text-neutral-950 font-bold text-xs transition-all disabled:opacity-50 disabled:cursor-wait"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+            Tentar novamente
+          </button>
+        </div>
+      ) : isLoading && items.length === 0 ? (
+        <div className="flex flex-col items-center gap-3 py-16">
+          <div className="w-8 h-8 border-2 border-[#D4AF37] border-t-transparent rounded-full animate-spin" />
+          <span className="text-xs text-neutral-400">Carregando estoque do Supabase...</span>
+        </div>
+      ) : (
+      <>
       {/* Cards de Métricas */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {/* Faturamento Total */}
@@ -526,6 +557,7 @@ export default function AdminPage() {
                           type="text"
                           value={item.nome}
                           onChange={(e) => handleCellChange(item.id, 'nome', e.target.value)}
+                          onBlur={() => handleCellBlur(item.id)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') e.currentTarget.blur();
                           }}
@@ -538,17 +570,19 @@ export default function AdminPage() {
                       <td className="py-1.5 px-2 border-r border-neutral-800/50">
                         <select
                           value={item.categorySlug || 'brincos'}
-                          onChange={(e) => handleCellChange(item.id, 'categorySlug', e.target.value)}
+                          onChange={(e) => handleSelectChange(item, 'categorySlug', e.target.value)}
                           className="w-full bg-transparent hover:bg-neutral-950 focus:bg-neutral-950 border border-transparent hover:border-neutral-800 focus:border-[#D4AF37] text-neutral-300 rounded-lg px-2 py-1.5 text-xs sm:text-sm focus:outline-none transition-all"
                         >
-                          <option value="brincos" className="bg-neutral-900 text-white">Brincos</option>
-                          <option value="colares" className="bg-neutral-900 text-white">Colares</option>
-                          <option value="pulseiras" className="bg-neutral-900 text-white">Pulseiras</option>
-                          <option value="aneis" className="bg-neutral-900 text-white">Anéis</option>
-                          <option value="tornozeleiras" className="bg-neutral-900 text-white">Tornozeleiras</option>
-                          <option value="conjuntos" className="bg-neutral-900 text-white">Conjuntos</option>
-                          <option value="relogios" className="bg-neutral-900 text-white">Relógios</option>
-                          <option value="piercings" className="bg-neutral-900 text-white">Piercings</option>
+                          {item.categorySlug && !categories.some((c) => c.slug === item.categorySlug) && (
+                            <option value={item.categorySlug} disabled className="bg-neutral-900 text-rose-400">
+                              Categoria removida ({item.categorySlug})
+                            </option>
+                          )}
+                          {categories.map((c) => (
+                            <option key={c.slug} value={c.slug} className="bg-neutral-900 text-white">
+                              {c.name}
+                            </option>
+                          ))}
                         </select>
                       </td>
 
@@ -560,6 +594,7 @@ export default function AdminPage() {
                             min="0"
                             value={item.estoqueAtual}
                             onChange={(e) => handleCellChange(item.id, 'estoqueAtual', parseInt(e.target.value, 10) || 0)}
+                            onBlur={() => handleCellBlur(item.id)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') e.currentTarget.blur();
                             }}
@@ -588,6 +623,7 @@ export default function AdminPage() {
                           min="0"
                           value={item.valor}
                           onChange={(e) => handleCellChange(item.id, 'valor', parseFloat(e.target.value) || 0)}
+                          onBlur={() => handleCellBlur(item.id)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') e.currentTarget.blur();
                           }}
@@ -603,6 +639,7 @@ export default function AdminPage() {
                           min="0"
                           value={item.lucro}
                           onChange={(e) => handleCellChange(item.id, 'lucro', parseFloat(e.target.value) || 0)}
+                          onBlur={() => handleCellBlur(item.id)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') e.currentTarget.blur();
                           }}
@@ -631,6 +668,7 @@ export default function AdminPage() {
                           type="text"
                           value={item.observacao || ''}
                           onChange={(e) => handleCellChange(item.id, 'observacao', e.target.value)}
+                          onBlur={() => handleCellBlur(item.id)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') e.currentTarget.blur();
                           }}
@@ -676,7 +714,8 @@ export default function AdminPage() {
         <div className="p-3 bg-neutral-950 border-t border-neutral-800 flex items-center justify-between">
           <button
             onClick={handleAddQuickRow}
-            className="flex items-center gap-2 text-xs font-bold text-emerald-400 hover:text-emerald-300 transition-colors px-3 py-1.5 rounded-lg hover:bg-neutral-900 border border-dashed border-emerald-500/30"
+            disabled={isSaving}
+            className="flex items-center gap-2 text-xs font-bold text-emerald-400 hover:text-emerald-300 transition-colors px-3 py-1.5 rounded-lg hover:bg-neutral-900 border border-dashed border-emerald-500/30 disabled:opacity-50 disabled:cursor-wait"
           >
             <Plus className="w-4 h-4" />
             <span>+ Adicionar Novo Modelo</span>
@@ -686,6 +725,8 @@ export default function AdminPage() {
           </span>
         </div>
       </div>
+      </>
+      )}
 
       {/* --- MODAL NOVO / EDITAR MODELO (OPCIONAL/SUPORTE) --- */}
       {isItemModalOpen && (
@@ -778,14 +819,11 @@ export default function AdminPage() {
                   onChange={(e) => setFormCategorySlug(e.target.value)}
                   className="w-full bg-neutral-950 border border-neutral-800 focus:border-[#D4AF37] rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none"
                 >
-                  <option value="brincos">Brincos</option>
-                  <option value="colares">Colares</option>
-                  <option value="pulseiras">Pulseiras</option>
-                  <option value="aneis">Anéis</option>
-                  <option value="tornozeleiras">Tornozeleiras</option>
-                  <option value="conjuntos">Conjuntos</option>
-                  <option value="relogios">Relógios</option>
-                  <option value="piercings">Piercings</option>
+                  {categories.map((c) => (
+                    <option key={c.slug} value={c.slug}>
+                      {c.name}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -812,7 +850,8 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2.5 rounded-xl bg-[#D4AF37] hover:bg-[#c49f27] text-neutral-950 font-bold text-xs transition-all shadow-md"
+                  disabled={isSaving}
+                  className="px-5 py-2.5 rounded-xl bg-[#D4AF37] hover:bg-[#c49f27] text-neutral-950 font-bold text-xs transition-all shadow-md disabled:opacity-50 disabled:cursor-wait"
                 >
                   Salvar Modelo
                 </button>
@@ -893,7 +932,8 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="submit"
-                  className="w-1/2 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs transition-all shadow-lg shadow-emerald-500/20 active:scale-95"
+                  disabled={isSaving}
+                  className="w-1/2 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs transition-all shadow-lg shadow-emerald-500/20 active:scale-95 disabled:opacity-50 disabled:cursor-wait"
                 >
                   Confirmar Venda
                 </button>
