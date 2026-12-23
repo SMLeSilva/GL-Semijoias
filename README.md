@@ -1,7 +1,7 @@
 # GL Semijoias Finas — Catálogo online com painel de gestão
 
 <p align="center">
-  <img src="public/images/hero-banner.png" alt="Conjunto de colar e brincos da GL Semijoias, imagem de destaque da página inicial" width="360">
+  <img src="https://gl-semijoias-peach.vercel.app/_next/image?url=%2Fimages%2Fhero-banner.png&w=640&q=75" alt="Conjunto de colar e brincos da GL Semijoias, imagem de destaque da página inicial" width="360">
 </p>
 
 Site-catálogo de uma loja de semijoias e peças em aço inox, com atendimento e venda pelo WhatsApp e um painel administrativo para controlar modelos, preços, custos, vendas e lucro sem precisar de planilha.
